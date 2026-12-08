@@ -38,7 +38,7 @@
     "jsonwebtoken": "^9.0.3",
     "mmdb-lib": "^3.0.5",
     "node-nmap": "^4.0.0",
-    "nodemailer": "^10.6.1",
+    "nodemailer": "^10.6.3",
     "pg": "^8.23.1",
     "qs": "^6.17.1",
     "recheck": "^4.6.2",
@@ -57,7 +57,7 @@
     "@types/qs": "^6.15.1",
     "@types/xml2js": "^0.4.14",
     "eslint": "^10.16.0",
-    "prettier": "^3.10.1",
+    "prettier": "^3.10.2",
     "tsx": "^4.23.15",
     "typescript": "^5.3.3",
     "typescript-eslint": "^8.74.0"

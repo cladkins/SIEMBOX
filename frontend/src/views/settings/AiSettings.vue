@@ -24,6 +24,9 @@
             style="width: 320px"
             :placeholder="aiForm.provider === 'ollama' ? 'http://localhost:11434' : 'https://api.openai.com/v1'"
           />
+          <el-text v-if="ollamaBaseUrlNote(aiForm.provider, aiForm.baseUrl)" size="small" type="warning" class="base-url-note">
+            {{ ollamaBaseUrlNote(aiForm.provider, aiForm.baseUrl) }}
+          </el-text>
         </el-form-item>
 
         <el-form-item v-if="aiForm.provider !== 'ollama'" label="API Key" :required="aiKeyNeeded && !aiForm.removeKey">
@@ -90,6 +93,9 @@
               style="width: 320px"
               :placeholder="blankBaseUrl(chatForm.provider, aiSaved)"
             />
+            <el-text v-if="ollamaBaseUrlNote(chatForm.provider, chatForm.baseUrl)" size="small" type="warning" class="base-url-note">
+              {{ ollamaBaseUrlNote(chatForm.provider, chatForm.baseUrl) }}
+            </el-text>
           </el-form-item>
 
           <el-form-item
@@ -200,6 +206,9 @@
               style="width: 320px"
               :placeholder="blankBaseUrl(triageForm.provider, chatSaved)"
             />
+            <el-text v-if="ollamaBaseUrlNote(triageForm.provider, triageForm.baseUrl)" size="small" type="warning" class="base-url-note">
+              {{ ollamaBaseUrlNote(triageForm.provider, triageForm.baseUrl) }}
+            </el-text>
           </el-form-item>
 
           <el-form-item
@@ -348,7 +357,7 @@ import { ElMessage } from 'element-plus';
 import { Check } from '@element-plus/icons-vue';
 import HelpTip from '@/components/HelpTip.vue';
 import McpServersCard from './McpServersCard.vue';
-import { ENV_KEY_VARS, blankBaseUrl, keyNeeded, type AiEndpoint } from './aiKeyTarget';
+import { ENV_KEY_VARS, blankBaseUrl, keyNeeded, ollamaBaseUrlNote, type AiEndpoint } from './aiKeyTarget';
 
 // A saved key is only sent to the provider and base URL it was saved for (the
 // API answers 400 to a change of either without apiKey), so each form asks for
@@ -761,6 +770,12 @@ onMounted(() => {
   display: block;
   width: 100%;
   margin-top: 2px;
+  line-height: 1.4;
+}
+.base-url-note {
+  display: block;
+  width: 100%;
+  margin-top: 4px;
   line-height: 1.4;
 }
 .key-needed {

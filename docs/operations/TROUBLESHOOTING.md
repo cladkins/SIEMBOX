@@ -2193,6 +2193,15 @@ SELECT a.created_at, u.username, a.resource_type, a.details->>'method' AS method
 
 If instead the browser shows *Request timed out* while the Analyst works, a proxy in front of SIEMBox gave up first: the Analyst may take the time budget plus up to 120 s for the answer (360 s at the 240 s maximum). The bundled frontend allows 420 s; a reverse proxy of your own needs a read timeout above the time budget + 120 s, or lower the *Time budget*.
 
+### Issue: Ollama Answers "404 page not found"
+
+**Symptoms:**
+- Generate with AI, the AI Analyst or AI Triage fails with `Ollama API 404: 404 page not found`
+
+**Cause:** the request went to a path Ollama doesn't have. SIEMBox adds `/api/chat` to the base URL. Earlier versions did so even when the base URL ended in `/v1` or `/api`, which gave `/v1/api/chat` or `/api/api/chat`. This version drops those endings for Ollama, including from a base URL saved earlier.
+
+**Solution:** set the base URL to Ollama's address alone, for example `http://host.docker.internal:11434`. Behind a reverse proxy that serves Ollama under a path, include that path (`https://proxy.example.com/ollama`). A 404 that says `model "..." not found` is about the model: pull it on the Ollama host with `ollama pull <model>`.
+
 ### Issue: Saving AI Settings Asks for the API Key Again, or the AI Analyst Has No Key After Upgrading
 
 **Symptoms:**

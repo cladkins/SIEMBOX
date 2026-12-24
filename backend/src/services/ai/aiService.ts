@@ -123,6 +123,7 @@ const ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1';
 /** The base URL a provider's requests, and so its API key, go to. */
 function requestBaseUrl(provider: AiProvider, baseUrl?: string): string {
   if (provider === 'anthropic') return ANTHROPIC_BASE_URL;
+  if (provider === 'ollama') return ollamaBaseUrl(baseUrl || DEFAULT_BASE_URLS.ollama!);
   return baseUrl || DEFAULT_BASE_URLS[provider] || '';
 }
 
@@ -137,6 +138,28 @@ function stripTrailingSlashes(s: string): string {
   let end = s.length;
   while (end > 0 && s.charCodeAt(end - 1) === 0x2f /* / */) end--;
   return s.slice(0, end);
+}
+
+/** The API paths an Ollama base URL is often given with; SIEMBox adds its own (/api/chat). */
+const OLLAMA_PATH_SUFFIXES = ['/v1', '/api'];
+
+/**
+ * An Ollama base URL as requests use it: without trailing slashes, and without
+ * the /v1 (Ollama's OpenAI-compatible API) or /api its documentation shows,
+ * which would make the request /v1/api/chat or /api/api/chat, a 404. Only the
+ * path counts, so a host named "api" stays. Other providers keep their path:
+ * an OpenAI-compatible base URL needs its /v1.
+ */
+export function ollamaBaseUrl(raw: string): string {
+  const s = stripTrailingSlashes(raw.trim());
+  let path: string;
+  try {
+    path = stripTrailingSlashes(new URL(s).pathname).toLowerCase();
+  } catch {
+    return s;
+  }
+  const suffix = OLLAMA_PATH_SUFFIXES.find((x) => path.endsWith(x) && s.toLowerCase().endsWith(x));
+  return suffix ? stripTrailingSlashes(s.slice(0, -suffix.length)) : s;
 }
 
 /**
@@ -175,6 +198,15 @@ function endpointOf(target: string): AiEndpoint | null {
   const provider = target.slice(0, space) as AiProvider;
   if (space < 0 || !Object.prototype.hasOwnProperty.call(DEFAULT_MODELS, provider)) return null;
   return { provider, baseUrl: target.slice(space + 1) };
+}
+
+/**
+ * A recorded target in today's form: one recorded for Ollama before /v1 and
+ * /api were dropped from its base URL is still the same place.
+ */
+function currentTarget(target: string): string {
+  const at = endpointOf(target);
+  return at?.provider === 'ollama' ? keyTarget(at.provider, at.baseUrl) : target;
 }
 
 // ---- Saved keys --------------------------------------------------------------
@@ -247,7 +279,7 @@ function openKey(s: AiSettings, scope: AiScope): SavedKey | null {
   if (bound !== null) {
     try {
       const b = JSON.parse(bound);
-      if (typeof b?.target === 'string' && b.keyHash === keyHash(apiKey)) target = b.target;
+      if (typeof b?.target === 'string' && b.keyHash === keyHash(apiKey)) target = currentTarget(b.target);
     } catch {
       // unreadable: no target recorded
     }
@@ -476,7 +508,11 @@ export function planAiSave(
   // Stored trimmed: surrounding spaces would end up in the request URL.
   if (input.model !== undefined) writes[names.model] = input.model.trim();
   if (input.baseUrl !== undefined) writes[names.baseUrl] = input.baseUrl.trim();
-  const target = resolveModels({ ...before, ...writes })[scope].target;
+  const after = resolveModels({ ...before, ...writes })[scope];
+  const target = after.target;
+  // Stored as it is used, so the settings page shows the address requests go to.
+  if (after.provider === 'ollama' && writes[names.baseUrl])
+    writes[names.baseUrl] = ollamaBaseUrl(writes[names.baseUrl]);
 
   if (input.apiKey === null || input.apiKey === '') {
     // removed: the env var (or the parent's key) applies
@@ -947,6 +983,8 @@ export interface GenerateResult {
   error?: string;
   /** The model's output was cut off at the output-token cap (see `error`). */
   truncated?: boolean;
+  /** The last model call itself failed (see `error`), so there was no output to validate. */
+  provider_failed?: boolean;
 }
 
 /**
@@ -984,7 +1022,12 @@ export async function generateParser(
         logOutputTruncated('parser builder', { limit: maxTokens, provider: cfg.provider, model: cfg.model });
         return { ...last, attempts: attempt, truncated: true, error: generationTruncatedError(maxTokens) };
       }
-      return { ...last, attempts: attempt, error: e instanceof Error ? e.message : String(e) };
+      return {
+        ...last,
+        attempts: attempt,
+        error: e instanceof Error ? e.message : String(e),
+        ...(out ? {} : { provider_failed: true }),
+      };
     }
 
     // STRICT validation + the ReDoS scan: the exact gate the catalog CI runs on
@@ -1095,6 +1138,8 @@ export interface GenerateRuleResult {
   error?: string;
   /** The model's output was cut off at the output-token cap (see `error`). */
   truncated?: boolean;
+  /** The last model call itself failed (see `error`), so there was no output to validate. */
+  provider_failed?: boolean;
 }
 
 /**
@@ -1135,7 +1180,12 @@ export async function generateDetection(
         logOutputTruncated('detection builder', { limit: maxTokens, provider: cfg.provider, model: cfg.model });
         return { ...last, attempts: attempt, truncated: true, error: generationTruncatedError(maxTokens) };
       }
-      return { ...last, attempts: attempt, error: e instanceof Error ? e.message : String(e) };
+      return {
+        ...last,
+        attempts: attempt,
+        error: e instanceof Error ? e.message : String(e),
+        ...(out ? {} : { provider_failed: true }),
+      };
     }
 
     const validation = validateRule(rule, { strict: false });

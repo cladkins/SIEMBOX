@@ -22,6 +22,36 @@ function stripTrailingSlashes(s: string): string {
   return s.slice(0, end);
 }
 
+/** The API paths an Ollama base URL is often given with; SIEMBox adds its own (/api/chat). */
+const OLLAMA_PATH_SUFFIXES = ['/v1', '/api'];
+
+/**
+ * An Ollama base URL as requests use it: without trailing slashes, and without
+ * the /v1 (Ollama's OpenAI-compatible API) or /api its documentation shows,
+ * which would make the request /v1/api/chat or /api/api/chat, a 404. Only the
+ * path counts, so a host named "api" stays. Other providers keep their path:
+ * an OpenAI-compatible base URL needs its /v1.
+ */
+export function ollamaBaseUrl(raw: string): string {
+  const s = stripTrailingSlashes(raw.trim());
+  let path: string;
+  try {
+    path = stripTrailingSlashes(new URL(s).pathname).toLowerCase();
+  } catch {
+    return s;
+  }
+  const suffix = OLLAMA_PATH_SUFFIXES.find((x) => path.endsWith(x) && s.toLowerCase().endsWith(x));
+  return suffix ? stripTrailingSlashes(s.slice(0, -suffix.length)) : s;
+}
+
+/** What a form says about an Ollama base URL whose /v1 or /api is dropped; '' when there is nothing to say. */
+export function ollamaBaseUrlNote(provider: string, baseUrl: string): string {
+  if (provider !== 'ollama') return '';
+  const used = ollamaBaseUrl(baseUrl);
+  if (used === stripTrailingSlashes(baseUrl.trim())) return '';
+  return `Ollama's base URL has no /v1 or /api: SIEMBox adds /api/chat itself, so it uses ${used}`;
+}
+
 /** Trimmed; scheme and host lower case; default port, fragment and trailing slashes dropped. Linear. */
 export function normalizeBaseUrl(raw: string): string {
   const s = raw.trim();
@@ -58,7 +88,8 @@ export function blankBaseUrl(provider: string, parent?: AiEndpoint): string {
 export function keyTargetOf(provider: string, baseUrl: string, parent?: AiEndpoint): string {
   const p = provider || parent?.provider || 'anthropic';
   if (p === 'anthropic') return 'anthropic';
-  return `${p} ${normalizeBaseUrl(baseUrl.trim() || blankBaseUrl(p, parent))}`;
+  const url = baseUrl.trim() || blankBaseUrl(p, parent);
+  return `${p} ${normalizeBaseUrl(p === 'ollama' ? ollamaBaseUrl(url) : url)}`;
 }
 
 /** What the API reports of a config's saved key (GET /api/settings/ai, /ai-chat, /ai-triage). */

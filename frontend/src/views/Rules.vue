@@ -484,7 +484,7 @@
         <el-alert type="error" :closable="false" :title="aiError" />
       </template>
 
-      <template v-if="aiResult">
+      <template v-if="showsValidation(aiResult)">
         <el-divider />
         <el-alert
           :type="aiResult.ok ? 'success' : 'warning'"
@@ -643,6 +643,7 @@ import yaml from 'js-yaml';
 import RegexProblemAlert from '@/components/RegexProblemAlert.vue';
 import UnsafeRegexTag from '@/components/UnsafeRegexTag.vue';
 import { batchProblem, problemFromError, storedUnsafeProblem, warningsProblem, type InlineProblem } from '@/utils/regexSafety';
+import { showsValidation } from '@/utils/aiGeneration';
 import { useRoute } from 'vue-router';
 import TechniqueChips from '@/components/attack/TechniqueChips.vue';
 import TechniqueSelect from '@/components/attack/TechniqueSelect.vue';

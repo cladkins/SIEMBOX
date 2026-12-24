@@ -3,7 +3,7 @@
     <div class="page-header">
       <h2>Threat Hunting</h2>
       <p class="subtitle">
-        Give SIEMBox a threat report (a URL, pasted text or a STIX bundle) or a feed to watch. It extracts the
+        Give SIEMBox a threat report (a URL, pasted text, a STIX bundle or a MISP event) or a feed to watch. It extracts the
         indicators and hunt hypotheses, searches your logs for them, and publishes each hunt as STIX 2.1 over TAXII.
       </p>
     </div>
@@ -41,7 +41,12 @@
             </template>
           </el-table-column>
           <el-table-column label="Status" width="120">
-            <template #default="{ row }"><el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag></template>
+            <template #default="{ row }">
+              <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
+              <div v-if="row.status === 'running' && row.progress" class="ctx">{{ row.progress }}</div>
+              <div v-else-if="queueLabel(row)" class="ctx">{{ queueLabel(row) }}</div>
+              <div v-else-if="row.status === 'completed' && !row.search_complete" class="ctx">partial window</div>
+            </template>
           </el-table-column>
           <el-table-column prop="indicator_count" label="IOCs" width="70" align="right" />
           <el-table-column prop="hypothesis_count" label="Hypotheses" width="115" align="right" />
@@ -74,8 +79,9 @@
       <!-- Sources -->
       <el-tab-pane label="Monitored sources" name="sources">
         <p class="muted">
-          SIEMBox checks each source on its interval. A feed (RSS or Atom) creates a hunt for every new article; the
-          first check takes the newest 3. A page creates a new hunt when its indicators change.
+          SIEMBox checks a source as soon as you add it, then again on its interval. A feed (RSS or Atom) creates a hunt for every new article; the
+          first check takes the newest 3. A MISP feed (a directory with manifest.json, such as CIRCL's OSINT feed) creates a hunt
+          for every new event, the same way. A page creates a new hunt when its indicators change.
         </p>
         <div class="toolbar">
           <el-button v-if="canAnalyst" type="primary" @click="openSource()"><el-icon><Plus /></el-icon> Add source</el-button>
@@ -98,9 +104,17 @@
           </el-table-column>
           <el-table-column label="Last check" min-width="200">
             <template #default="{ row }">
-              <span>{{ fmt(row.last_checked_at) }}</span>
+              <el-tag v-if="row.checking" type="warning" size="small">checking…</el-tag>
+              <span v-else>{{ row.last_checked_at ? fmt(row.last_checked_at) : 'not yet' }}</span>
               <el-tag v-if="row.last_status === 'error'" type="danger" size="small" class="ml">error</el-tag>
               <div v-if="row.last_error" class="error-text">{{ row.last_error }}</div>
+            </template>
+          </el-table-column>
+          <el-table-column label="Next check" width="150">
+            <template #default="{ row }">
+              <span v-if="!row.enabled" class="muted">off</span>
+              <span v-else-if="row.checking || !row.last_checked_at" class="muted">now</span>
+              <span v-else>{{ fmt(row.next_check_at) }}</span>
             </template>
           </el-table-column>
           <el-table-column label="Hunts" width="80" align="right">
@@ -171,7 +185,7 @@
           <el-radio-group v-model="newHunt.mode">
             <el-radio-button value="url">Report URL</el-radio-button>
             <el-radio-button value="text">Paste text</el-radio-button>
-            <el-radio-button value="stix">STIX bundle</el-radio-button>
+            <el-radio-button value="stix">STIX or MISP file</el-radio-button>
           </el-radio-group>
         </el-form-item>
         <el-form-item v-if="newHunt.mode === 'url'" label="URL of the report, advisory or blog post (https)">
@@ -180,7 +194,7 @@
         <el-form-item v-else-if="newHunt.mode === 'text'" label="Report text">
           <el-input v-model="newHunt.text" type="textarea" :rows="10" placeholder="Paste the report, an IOC list, an email..." />
         </el-form-item>
-        <el-form-item v-else label="STIX 2.x bundle (.json)">
+        <el-form-item v-else label="STIX 2.x bundle or MISP event (.json)">
           <input type="file" accept=".json,application/json,application/stix+json" @change="readStixFile" />
           <el-text v-if="newHunt.stixName" size="small" type="info">{{ newHunt.stixName }}</el-text>
         </el-form-item>
@@ -217,7 +231,7 @@
     <!-- Source editor -->
     <el-dialog v-model="sourceForm.visible" :title="sourceForm.id ? 'Edit source' : 'Add source'" width="560px">
       <el-form label-position="top">
-        <el-form-item label="URL (https): an RSS/Atom feed or a page">
+        <el-form-item label="URL (https): an RSS/Atom feed, a MISP feed directory or a page">
           <el-input v-model="sourceForm.url" placeholder="https://vendor.example/blog/feed/" />
         </el-form-item>
         <el-form-item label="Name">
@@ -230,6 +244,7 @@
                 <el-option label="Detect" value="auto" />
                 <el-option label="Feed (RSS/Atom)" value="feed" />
                 <el-option label="Page" value="page" />
+                <el-option label="MISP feed" value="misp" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -262,6 +277,7 @@
       <div v-if="detail" v-loading="detailLoading">
         <div class="detail-head">
           <el-tag :type="statusType(detail.status)">{{ detail.status }}</el-tag>
+          <el-text v-if="queueLabel(detail)" size="small" type="info">{{ queueLabel(detail) }}</el-text>
           <el-tag v-if="detail.extraction_method" type="info" size="small">{{ detail.extraction_method }}</el-tag>
           <span class="muted">Last {{ detail.lookback_days }} days · {{ originLabel(detail) }}</span>
         </div>
@@ -279,10 +295,19 @@
         <el-alert v-if="detail.error" type="error" :title="detail.error" :closable="false" show-icon class="mb" />
         <el-alert v-if="detail.extraction_note" type="info" :title="detail.extraction_note" :closable="false" class="mb" />
         <el-alert
-          v-if="detail.results_truncated"
-          type="warning"
-          title="Over 20,000 log lines matched; the counts cover the newest of them. Switch off noisy terms or shorten the window."
+          v-if="busy && detail.progress"
+          type="info"
+          :title="detail.progress"
           :closable="false"
+          show-icon
+          class="mb"
+        />
+        <el-alert
+          v-else-if="detail.status === 'completed' && !detail.search_complete && detail.progress"
+          type="warning"
+          :title="detail.progress"
+          :closable="false"
+          show-icon
           class="mb"
         />
         <p v-if="detail.summary">{{ detail.summary }}</p>
@@ -468,7 +493,7 @@ function statusType(s: string): 'success' | 'warning' | 'danger' | 'info' | 'pri
 }
 
 function originLabel(h: any): string {
-  return ({ url: 'From a URL', text: 'From pasted text', stix: 'Imported STIX', source: 'From a monitored source' } as Record<string, string>)[h.origin] || h.origin;
+  return ({ url: 'From a URL', text: 'From pasted text', stix: 'Imported STIX', misp: 'Imported MISP event', source: 'From a monitored source' } as Record<string, string>)[h.origin] || h.origin;
 }
 
 function intervalLabel(min: number): string {
@@ -477,24 +502,27 @@ function intervalLabel(min: number): string {
   return `${min} min`;
 }
 
-async function loadSummary() {
+async function loadSummary(quiet = false) {
   try {
-    summary.value = (await api.getHuntSummary()).data;
+    summary.value = (await api.getHuntSummary(quiet)).data;
   } catch {
     /* toast shown by the API client */
   }
 }
 
-async function loadHunts() {
-  huntsLoading.value = true;
+async function loadHunts(quiet = false) {
+  if (!quiet) huntsLoading.value = true;
   try {
-    const { data } = await api.getHunts({
-      limit: pageSize,
-      offset: (page.value - 1) * pageSize,
-      status: filters.status || undefined,
-      search: filters.search || undefined,
-      source_id: filters.source_id,
-    });
+    const { data } = await api.getHunts(
+      {
+        limit: pageSize,
+        offset: (page.value - 1) * pageSize,
+        status: filters.status || undefined,
+        search: filters.search || undefined,
+        source_id: filters.source_id,
+      },
+      quiet
+    );
     hunts.value = data.hunts;
     total.value = data.total;
   } finally {
@@ -502,10 +530,10 @@ async function loadHunts() {
   }
 }
 
-async function loadSources() {
-  sourcesLoading.value = true;
+async function loadSources(quiet = false) {
+  if (!quiet) sourcesLoading.value = true;
   try {
-    sources.value = (await api.getHuntSources()).data.sources;
+    sources.value = (await api.getHuntSources(quiet)).data.sources;
   } finally {
     sourcesLoading.value = false;
   }
@@ -521,6 +549,37 @@ async function loadTokens() {
 function refreshAll() {
   void loadSummary();
   void loadHunts();
+  lastAction = Date.now();
+  scheduleListRefresh();
+}
+
+/** "3rd in queue" for a hunt waiting its turn (hunts run one at a time). */
+function queueLabel(h: any): string {
+  if (!BUSY.includes(h.status) || h.queue_position === null || h.queue_position === undefined) return '';
+  if (h.queue_position === 0) return '';
+  const n = h.queue_position;
+  const suffix = n % 10 === 1 && n % 100 !== 11 ? 'st' : n % 10 === 2 && n % 100 !== 12 ? 'nd' : n % 10 === 3 && n % 100 !== 13 ? 'rd' : 'th';
+  return `waiting: ${n}${suffix} in queue`;
+}
+
+// The page keeps itself current: sources are checked and hunts run in the
+// background, so without this nothing new shows until a reload. Faster while
+// anything is busy; paused while the tab is hidden.
+let listTimer: ReturnType<typeof setTimeout> | null = null;
+/** When the user last started something (a hunt, a source, a check): refresh fast for a while after. */
+let lastAction = 0;
+function scheduleListRefresh() {
+  if (listTimer) clearTimeout(listTimer);
+  const busyNow =
+    Date.now() - lastAction < 120_000 ||
+    hunts.value.some((h) => BUSY.includes(h.status)) ||
+    sources.value.some((s) => s.checking);
+  listTimer = setTimeout(async () => {
+    if (!document.hidden) {
+      await Promise.allSettled([loadSummary(true), loadHunts(true), loadSources(true)]);
+    }
+    scheduleListRefresh();
+  }, busyNow ? 5000 : 30000);
 }
 
 // ---- New hunt
@@ -772,8 +831,11 @@ async function saveSource() {
     if (id) await api.updateHuntSource(id, body);
     else await api.createHuntSource(body);
     sourceForm.visible = false;
+    if (!id && body.url) ElMessage.success('Source added. SIEMBox is checking it now.');
     await loadSources();
     void loadSummary();
+    lastAction = Date.now();
+    scheduleListRefresh();
   } finally {
     sourceForm.saving = false;
   }
@@ -843,10 +905,12 @@ onMounted(() => {
   void loadSources();
   void loadTokens();
   window.addEventListener('resize', onResize);
+  scheduleListRefresh();
 });
 
 onBeforeUnmount(() => {
   if (pollTimer) clearTimeout(pollTimer);
+  if (listTimer) clearTimeout(listTimer);
   window.removeEventListener('resize', onResize);
 });
 </script>

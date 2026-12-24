@@ -8,7 +8,13 @@
  *         feed doesn't start a hunt for its whole archive.
  *   page  a single page (an advisory, an IOC list): a new hunt whenever the
  *         set of indicators on it changes.
- *   auto  decide from what the URL returns (a STIX bundle counts as a page).
+ *   misp  a MISP feed (the directory with manifest.json and one <uuid>.json
+ *         per event, like CIRCL's OSINT feed): each new event becomes a hunt
+ *         that reads the event's attributes (misp.ts). The first check hunts
+ *         the newest FIRST_CHECK_ITEMS events and marks the rest seen.
+ *   auto  decide from what the URL returns: a manifest.json URL, a MISP
+ *         manifest or a directory listing that links to one is a MISP feed;
+ *         a STIX bundle counts as a page.
  *
  * Fetching uses fetchSource.ts: public HTTPS hosts only.
  */
@@ -18,7 +24,8 @@ import { logger } from '../../utils/logger';
 import { ErrorLogService } from '../errors/errorLogService';
 import { getTechnique } from '../attack/attackData';
 import { extractIocs, siteDomain } from './iocExtract';
-import { documentKind, fetchDocument, htmlToText, parseFeed, urlRejection } from './fetchSource';
+import { documentKind, fetchDocument, htmlToText, LARGE_FETCH_MAX_BYTES, parseFeed, urlRejection } from './fetchSource';
+import { isMispManifest, looksLikeMispFeedIndex, mispFeedUrls, parseMispManifest } from './misp';
 import { clampLookback, createHunt, HuntError } from './huntService';
 
 export const FIRST_CHECK_ITEMS = 3;
@@ -27,7 +34,7 @@ const MIN_INTERVAL = 30;
 const MAX_INTERVAL = 10_080;
 const DEFAULT_INTERVAL = 360;
 
-export type SourceKind = 'auto' | 'feed' | 'page';
+export type SourceKind = 'auto' | 'feed' | 'page' | 'misp';
 
 export interface HuntSource {
   id: number;
@@ -50,7 +57,24 @@ export interface HuntSource {
 }
 
 const PUBLIC_COLUMNS = `id, name, url, kind, enabled, check_interval_minutes, lookback_days, alert_on_match, use_ai,
-  last_checked_at, last_status, last_error, hunts_created, created_by, created_at, updated_at`;
+  last_checked_at, last_status, last_error, hunts_created, created_by, created_at, updated_at,
+  CASE WHEN enabled AND last_checked_at IS NOT NULL
+       THEN last_checked_at + make_interval(mins => check_interval_minutes) END AS next_check_at`;
+
+/** Sources being checked now: a second check of the same source waits for the first to finish. */
+const checking = new Set<number>();
+
+export function isChecking(id: number): boolean {
+  return checking.has(id);
+}
+
+/**
+ * Check a source in the background, right away (a new or re-enabled source
+ * shouldn't wait for the next job tick). Errors are recorded on the source.
+ */
+export function checkSoon(id: number): void {
+  void checkSource(id).catch((err) => logger.warn(`[HuntSources] background check of source ${id} failed: ${(err as Error).message}`));
+}
 
 function clampInterval(raw: unknown): number {
   const n = parseInt(String(raw ?? ''), 10);
@@ -60,13 +84,13 @@ function clampInterval(raw: unknown): number {
 
 function cleanKind(raw: unknown): SourceKind {
   if (raw === undefined || raw === null || raw === '') return 'auto';
-  if (raw === 'auto' || raw === 'feed' || raw === 'page') return raw;
-  throw new HuntError(400, 'kind must be auto, feed or page');
+  if (raw === 'auto' || raw === 'feed' || raw === 'page' || raw === 'misp') return raw;
+  throw new HuntError(400, 'kind must be auto, feed, page or misp');
 }
 
-export async function listSources(): Promise<HuntSource[]> {
+export async function listSources(): Promise<Array<HuntSource & { checking: boolean }>> {
   const r = await query(`SELECT ${PUBLIC_COLUMNS} FROM hunt_sources ORDER BY name, id`);
-  return r.rows;
+  return r.rows.map((row: HuntSource) => ({ ...row, checking: checking.has(row.id) }));
 }
 
 export async function getSource(id: number): Promise<HuntSource | null> {
@@ -108,7 +132,9 @@ export async function createSource(input: SourceInput, createdBy: number | null)
         createdBy,
       ]
     );
-    return r.rows[0];
+    const source = r.rows[0] as HuntSource;
+    if (source.enabled) checkSoon(source.id);
+    return { ...source, checking: source.enabled } as HuntSource;
   } catch (err) {
     if ((err as { code?: string }).code === '23505') throw new HuntError(409, 'That URL is already a source.');
     throw err;
@@ -142,7 +168,12 @@ export async function updateSource(id: number, input: SourceInput): Promise<Hunt
       `UPDATE hunt_sources SET ${sets.join(', ')}, updated_at = NOW() WHERE id = $1 RETURNING ${PUBLIC_COLUMNS}`,
       params
     );
-    return r.rows[0] || null;
+    const source = (r.rows[0] as HuntSource | undefined) ?? null;
+    // A changed URL or kind, or a source switched back on, is checked now.
+    if (source?.enabled && (typeof input.url === 'string' || input.kind !== undefined || input.enabled === true)) {
+      checkSoon(source.id);
+    }
+    return source;
   } catch (err) {
     if ((err as { code?: string }).code === '23505') throw new HuntError(409, 'That URL is already a source.');
     throw err;
@@ -161,21 +192,27 @@ function textOfHtml(html: string | null): string | null {
 
 export interface CheckResult {
   ok: boolean;
-  kind?: 'feed' | 'page';
+  kind?: 'feed' | 'page' | 'misp';
   hunts_created: number;
   error?: string;
 }
 
 /** Check one source now. Records the outcome on the source; never throws. */
 export async function checkSource(id: number): Promise<CheckResult> {
+  if (checking.has(id)) return { ok: false, hunts_created: 0, error: 'A check of this source is already running.' };
+  checking.add(id);
+  try {
+    return await checkSourceNow(id);
+  } finally {
+    checking.delete(id);
+  }
+}
+
+async function checkSourceNow(id: number): Promise<CheckResult> {
   const source = await getSource(id);
   if (!source) return { ok: false, hunts_created: 0, error: 'Source not found' };
   let created = 0;
   try {
-    const doc = await fetchDocument(source.url);
-    const detected = documentKind(doc);
-    const kind: 'feed' | 'page' =
-      source.kind === 'feed' || (source.kind === 'auto' && detected === 'feed') ? 'feed' : 'page';
     const huntDefaults = {
       lookbackDays: source.lookback_days,
       alertOnMatch: source.alert_on_match,
@@ -183,6 +220,27 @@ export async function checkSource(id: number): Promise<CheckResult> {
       sourceId: source.id,
       createdBy: source.created_by,
     };
+    const counted = { created: 0 };
+    const misp = async () => {
+      await checkMispFeed(source, huntDefaults, counted);
+      created = counted.created;
+      await recordCheck(id, 'ok', null, source.last_content_hash, created);
+      return { ok: true, kind: 'misp' as const, hunts_created: created };
+    };
+    if (source.kind === 'misp' || (source.kind === 'auto' && /\/manifest\.json$/i.test(new URL(source.url).pathname))) {
+      return await misp();
+    }
+
+    const doc = await fetchDocument(source.url, undefined, { maxBytes: LARGE_FETCH_MAX_BYTES });
+    const detected = documentKind(doc);
+    if (
+      source.kind === 'auto' &&
+      (detected === 'misp-manifest' || (detected === 'html' && looksLikeMispFeedIndex(doc.body)))
+    ) {
+      return await misp();
+    }
+    const kind: 'feed' | 'page' =
+      source.kind === 'feed' || (source.kind === 'auto' && detected === 'feed') ? 'feed' : 'page';
 
     if (kind === 'feed') {
       if (detected !== 'feed') throw new HuntError(422, 'The URL did not return an RSS or Atom feed.');
@@ -196,7 +254,7 @@ export async function checkSource(id: number): Promise<CheckResult> {
         : { rows: [] };
       const seen = new Set(seenRows.rows.map((r: { item_key: string }) => r.item_key));
       const fresh = feed.items.filter((i) => !seen.has(i.key));
-      const firstCheck = !source.last_checked_at;
+      const firstCheck = await isFirstCheck(source.id);
       const toHunt = fresh.slice(0, firstCheck ? FIRST_CHECK_ITEMS : MAX_NEW_ITEMS_PER_CHECK);
       // On the first check, the older items are recorded as seen without a hunt.
       const skipped = firstCheck ? fresh.slice(FIRST_CHECK_ITEMS) : [];
@@ -221,13 +279,10 @@ export async function checkSource(id: number): Promise<CheckResult> {
           [id, item.key, itemUrl, item.title, item.published, huntId]
         );
       }
-      for (const item of skipped) {
-        await query(
-          `INSERT INTO hunt_source_items (source_id, item_key, item_url, title, published_at)
-           VALUES ($1, $2, $3, $4, $5) ON CONFLICT (source_id, item_key) DO NOTHING`,
-          [id, item.key, item.url, item.title, item.published]
-        );
-      }
+      await markSeen(
+        id,
+        skipped.map((i) => ({ key: i.key, url: i.url, title: i.title, published: i.published }))
+      );
     } else {
       // A page: a new hunt when its indicators change.
       let fingerprint: string;
@@ -267,6 +322,96 @@ export async function checkSource(id: number): Promise<CheckResult> {
     ErrorLogService.logBackgroundError('hunt-source', `${source.name}: ${message}`, { dedupeKey: `hunt-source-${id}` });
     logger.warn(`[HuntSources] ${source.name} check failed: ${message}`);
     return { ok: false, hunts_created: created, error: message };
+  }
+}
+
+/**
+ * A source's first successful check: nothing recorded as seen yet. (Not "never
+ * checked": a first check that failed sets last_checked_at, and the retry must
+ * still take only the newest FIRST_CHECK_ITEMS, not a backlog.)
+ */
+async function isFirstCheck(sourceId: number): Promise<boolean> {
+  const r = await query(`SELECT EXISTS (SELECT 1 FROM hunt_source_items WHERE source_id = $1) AS any`, [sourceId]);
+  return !r.rows[0]?.any;
+}
+
+/** Record items as seen without a hunt, in bulk (a MISP feed's first check can skip thousands). */
+async function markSeen(
+  sourceId: number,
+  items: Array<{ key: string; url: string | null; title: string | null; published: Date | null }>
+): Promise<void> {
+  for (let i = 0; i < items.length; i += 1000) {
+    const chunk = items.slice(i, i + 1000);
+    await query(
+      `INSERT INTO hunt_source_items (source_id, item_key, item_url, title, published_at)
+       SELECT $1, k, u, t, p FROM unnest($2::text[], $3::text[], $4::text[], $5::timestamptz[]) AS x(k, u, t, p)
+       ON CONFLICT (source_id, item_key) DO NOTHING`,
+      [
+        sourceId,
+        chunk.map((c) => c.key),
+        chunk.map((c) => c.url),
+        chunk.map((c) => c.title),
+        chunk.map((c) => c.published),
+      ]
+    );
+  }
+}
+
+/**
+ * A MISP feed: read its manifest.json and start a hunt for each event not seen
+ * before (the newest FIRST_CHECK_ITEMS on the first check, which marks the
+ * rest seen; then up to MAX_NEW_ITEMS_PER_CHECK a check, newest first). Each
+ * hunt reads the event file <uuid>.json (misp.ts parseMispEvent).
+ */
+async function checkMispFeed(
+  source: HuntSource,
+  huntDefaults: { lookbackDays: number; alertOnMatch: boolean; useAi: boolean; sourceId: number; createdBy: number | null },
+  counted: { created: number }
+): Promise<void> {
+  const { base, manifest } = mispFeedUrls(source.url);
+  const doc = await fetchDocument(manifest, undefined, { maxBytes: LARGE_FETCH_MAX_BYTES });
+  let json: unknown;
+  try {
+    json = JSON.parse(doc.body);
+  } catch {
+    throw new HuntError(422, `${manifest} is not JSON, so this is not a MISP feed.`);
+  }
+  if (!isMispManifest(json)) throw new HuntError(422, `${manifest} is not a MISP feed manifest.`);
+  const entries = parseMispManifest(json);
+  const keys = entries.map((e) => e.uuid);
+  const seenRows = keys.length
+    ? await query(`SELECT item_key FROM hunt_source_items WHERE source_id = $1 AND item_key = ANY($2::text[])`, [
+        source.id,
+        keys,
+      ])
+    : { rows: [] };
+  const seen = new Set(seenRows.rows.map((r: { item_key: string }) => r.item_key));
+  const fresh = entries.filter((e) => !seen.has(e.uuid));
+  const firstCheck = await isFirstCheck(source.id);
+  const toHunt = fresh.slice(0, firstCheck ? FIRST_CHECK_ITEMS : MAX_NEW_ITEMS_PER_CHECK);
+  const published = (e: (typeof entries)[number]) =>
+    e.timestamp > 0 ? new Date(e.timestamp * 1000) : e.date ? new Date(e.date) : null;
+
+  for (const e of toHunt) {
+    const eventUrl = `${base}${e.uuid}.json`;
+    const hunt = await createHunt({
+      origin: 'source',
+      url: eventUrl,
+      title: e.info || `MISP event ${e.uuid}`,
+      ...huntDefaults,
+    });
+    counted.created++;
+    await query(
+      `INSERT INTO hunt_source_items (source_id, item_key, item_url, title, published_at, hunt_id)
+       VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (source_id, item_key) DO NOTHING`,
+      [source.id, e.uuid, eventUrl, e.info, published(e), hunt.id]
+    );
+  }
+  if (firstCheck) {
+    await markSeen(
+      source.id,
+      fresh.slice(FIRST_CHECK_ITEMS).map((e) => ({ key: e.uuid, url: `${base}${e.uuid}.json`, title: e.info, published: published(e) }))
+    );
   }
 }
 

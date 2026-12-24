@@ -31,6 +31,7 @@ Start by checking container health: `docker compose -f compose.prod.yaml ps` and
 
 - Confirm a provider/key is set in *Settings → AI Builder* (or via env).
 - For **Ollama**, the base URL must be reachable **from the backend container** — bind Ollama to `0.0.0.0` and use the host LAN IP or `http://host.docker.internal:11434`, not `localhost`.
+- For **Ollama**, enter the address alone, without `/v1` or `/api` (`http://host:11434`). SIEMBox adds `/api/chat` itself and drops those endings if you include them.
 - If a generated artifact isn't fully valid, you can **Save anyway** and refine it manually.
 
 ## An AI answer is cut off

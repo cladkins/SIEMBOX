@@ -73,7 +73,7 @@ The Analyst has its **own model configuration**, separate from the AI builder, u
 
 - **Provider** — `ollama` (local), `openai`, or `anthropic`.
 - **Model** — e.g. an Ollama model name, or a cloud model.
-- **Base URL** — for Ollama / OpenAI-compatible endpoints.
+- **Base URL** — for Ollama / OpenAI-compatible endpoints. Ollama takes the address alone (`http://host:11434`); an OpenAI-compatible endpoint usually needs its `/v1`.
 - **API key** — for cloud providers; **encrypted at rest** with `CREDENTIAL_ENCRYPTION_KEY`.
 
 Leave a field blank to **inherit** the main AI builder config, so you can run the Analyst on the same provider with no extra setup, or point it at a different (e.g. cheaper, local) model. See [Configuration](Configuration#ai-analyst-optional).

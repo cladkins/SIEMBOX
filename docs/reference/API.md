@@ -1875,6 +1875,11 @@ loop against the real engine (default ≤3 attempts) and returns the proposed
 artifact together with its validation and self-test results — it never returns an
 invalid parser/detection.
 
+When a call to the provider fails, the answer has its message in `error` and
+`"provider_failed": true`. The artifact is then `null`, unless an earlier attempt
+left a draft that failed validation. `provider_failed` is absent when the
+provider answered but its output was invalid.
+
 #### POST /api/parsers/ai/generate
 
 Generate a parser from a sample log line.
@@ -1944,6 +1949,10 @@ URL). SIEMBox only sends it there.
   provider's default (or the parent's, see above). `model` and `baseUrl` are
   saved without surrounding spaces. Changing only the model, or the Anthropic
   base URL, keeps the key.
+- For Ollama, SIEMBox adds `/api/chat` to the base URL itself, so a `/v1` or
+  `/api` at its end is dropped, along with trailing slashes: `http://host:11434/v1`
+  is saved and used as `http://host:11434`. One saved by an earlier version is
+  corrected when it is used. Other providers' base URLs keep their path.
 - A config with no key of its own can change freely: the key it sends then
   comes from its parent or an environment variable. A parent's saved key (the
   AI Builder's for the AI Analyst, the AI Analyst's for AI Triage) is only used

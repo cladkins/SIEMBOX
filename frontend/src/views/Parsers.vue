@@ -507,7 +507,7 @@ e.g. Jan 1 12:00:00 host myapp: login failed from 203.0.113.5"
         <el-alert type="error" :closable="false" :title="aiError" />
       </template>
 
-      <template v-if="aiResult">
+      <template v-if="showsValidation(aiResult)">
         <el-divider />
         <el-alert
           :type="aiResult.ok ? 'success' : 'warning'"
@@ -618,6 +618,7 @@ import { Plus, Delete, Right, CircleCheck, Upload, Shop, Refresh, MagicStick, Do
 import RegexProblemAlert from '@/components/RegexProblemAlert.vue';
 import UnsafeRegexTag from '@/components/UnsafeRegexTag.vue';
 import { batchProblem, problemFromError, storedUnsafeProblem, warningsProblem, type InlineProblem } from '@/utils/regexSafety';
+import { showsValidation } from '@/utils/aiGeneration';
 
 // Viewers browse, test saved parsers, export and contribute. Changing parsers
 // (create, edit, enable, import, catalog install, delete) is analyst and up,
